@@ -90,7 +90,7 @@ mask_apenas_urbano = ~mask_sem_urbano
 
 maior_d_ref = max(max(escalas) for escalas in ESPECIES_ESCALAS.values())
 k_min = -math.log(PROB_NA_DISTANCIA_REF) / float(maior_d_ref)
-DIST_MAX_BUSCA = -math.log(PROB_CORTE_MIN) / k_min  # Raio máximo onde p >= 0.05
+DIST_MAX_BUSCA = -math.log(PROB_CORTE_MIN) / k_min                    # Raio máximo onde p >= 0.05
 
 usar_cache = False
 #reutiliza cache de outros processamentos
@@ -131,7 +131,7 @@ if not usar_cache:
 # 4. MOTOR VETORIZADO EM C (SCIPY DIJKSTRA + ÁLGEBRA MATRICIAL NUMPY) #
 
 def calcular_metricas_grafo(indices_ativos, pesos_arestas, arestas_binarias):
-    """Calcula numerador PC, fluxo direto urbano e m_eff em milissegundos usando matrizes esparsas em C."""
+    """Calcula numerador PC, fluxo direto urbano e m_eff usando matrizes esparsas em C."""
     n_sub = len(indices_ativos)
     areas_sub = vetor_areas[indices_ativos]
     
