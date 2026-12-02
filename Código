@@ -1,0 +1,238 @@
+#Código auxiliar gerado com suporte do Google Gemini (versão 4 Hydrogen)
+
+#Data: 01/12/2026 | Prompt: "utilizando o texto no artigo https://doi.org/10.1007/s10980-011-9667-2 
+#como eferencia inicial, me ajude a contruir um codigo utilizando ferramentas do QGIS (preferencialmente ferramentas 
+#nativas) para a conectividade ecologica utilizando uma abordagem multi escalar com as especies Chiroxiphia caudata, 
+#Pyriglena leucoptera e Xiphorhynchus fuscus. Inclua outras metricas importantes para uma analise de conectividade 
+#ecologica como effective mesh size, e within-patch connectivity. considere que minha analise é totalmente baseada 
+#em dados coletados de outros artigos, portanto nao estou trabalhando com amostras e sim com dados espaciais apenas, 
+#em conjunto com dados de dispersão e tamanho de habitats das especies, considere o objetivo de comparar dois grafos 
+#de fragmentos, um da paisagem total e outro sem os fragmentos urbanos (utilizando um buffer de 200 metros em torno 
+#da classificação urbana e retirando os fragmentos dentro deste buffer), para comparar a conectividade da paisagem 
+#com e sem os fragmentos urbanos. me ajudea a otimizar o codigo, pois são mais de 7500 fragmentos"
+
+# Revisado e adaptado pela autora.
+
+import os
+import math
+import time
+import csv
+import numpy as np
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import dijkstra, connected_components
+from qgis.core import QgsProject, QgsSpatialIndex
+from PyQt5.QtWidgets import QApplication
+
+# 1. PARÂMETROS DE ENTRADA (ADAPTE AQUI CONFORME AS SUAS CAMADAS NO QGIS) #
+
+CAMADA_TOTAL = 'classes_florestais'            # Nome da camada com TODOS os fragmentos
+CAMADA_SEM_URBANOS = 'classes_florestais_sem_urbanos'            # Nome da camada SEM os fragmentos urbanos (buffer 200m)
+CAMPO_ID = 'fid'            # Nome da coluna de ID único (nas duas camadas)
+CAMPO_AREA_HA = 'area_ha'            # Nome da coluna de área em ha
+AREA_PAISAGEM_HA = 277432.550630            # Área total da região de estudo em hectares (A_L).
+
+# Pasta e arquivo de saída (cria a pasta automaticamente se não existir)
+PASTA_SAIDA = "C:\\Users\\LuizaF\\Downloads\\QGIS\\Projetos\\vetores\\cobertura_uso_terra_Brasil zip\\Uso_do_solo_SP_MapBiomas\\metricas_paisagem"
+ARQUIVO_CSV = os.path.join(PASTA_SAIDA, 'comparacao_conectividade_urbana.csv')
+ARQUIVO_CACHE_DIST = os.path.join(PASTA_SAIDA, 'cache_distancias_borda.npz')
+
+# DEFINIÇÃO BIOLÓGICA DA DISTÂNCIA DE REFERÊNCIA:
+PROB_NA_DISTANCIA_REF = 0.05             #  capacidade MÁXIMA de dispersão na literatura (p = 5%)
+PROB_CORTE_MIN = 0.01           # Define o corte técnico da cauda da curva exponencial (ignora conexões com p < 1%)
+
+# Capacidade maxima (p = 5%) de dispersão das Espécies: P. leucoptera (60m), C. caudata (130m), X. fuscus (145m)
+ESPECIES_ESCALAS = {
+    'Pyriglena_leucoptera': [60, 90, 120],
+    'Chiroxiphia_caudata':  [130, 195, 260],
+    'Xiphorhynchus_fuscus': [145, 218, 290]
+}
+
+# 2. PREPARAÇÃO DE PASTAS E LEITURA DAS CAMADAS #
+
+t_inicio = time.time()
+projeto = QgsProject.instance()
+lyr_tot_list = projeto.mapLayersByName(CAMADA_TOTAL)
+lyr_sem_list = projeto.mapLayersByName(CAMADA_SEM_URBANOS)
+lyr_tot = lyr_tot_list[0]
+lyr_sem = lyr_sem_list[0]
+idx_id_tot = lyr_tot.fields().indexOf(CAMPO_ID)
+idx_area_tot = lyr_tot.fields().indexOf(CAMPO_AREA_HA) if CAMPO_AREA_HA else -1
+idx_id_sem = lyr_sem.fields().indexOf(CAMPO_ID)
+
+# Mapeia cada ID original para um índice matricial contínuo [0, 1, ..., N-1]
+geometrias = {}
+areas_dict = {}
+fid_para_id = {}
+spatial_index = QgsSpatialIndex()
+for feat in lyr_tot.getFeatures():
+    nid = int(feat[idx_id_tot])
+    geom = feat.geometry()
+    if geom is None or geom.isEmpty():
+        continue
+    area_val = float(feat[idx_area_tot]) if (idx_area_tot != -1 and feat[idx_area_tot] is not None) else (geom.area() / 10000.0)
+    geometrias[nid] = geom
+    areas_dict[nid] = area_val
+    fid_para_id[feat.id()] = nid
+    spatial_index.addFeature(feat)
+ids_ordenados = sorted(areas_dict.keys())
+N = len(ids_ordenados)
+id_para_idx = {nid: i for i, nid in enumerate(ids_ordenados)}
+
+# Vetor numpy com as áreas na ordem dos índices [0..N-1]
+vetor_areas = np.array([areas_dict[nid] for nid in ids_ordenados], dtype=np.float64)
+
+# Máscaras booleanas indicando quais índices pertencem a cada cenário
+ids_sem_set = {int(f[idx_id_sem]) for f in lyr_sem.getFeatures() if int(f[idx_id_sem]) in areas_dict}
+mask_sem_urbano = np.array([nid in ids_sem_set for nid in ids_ordenados], dtype=bool)
+mask_apenas_urbano = ~mask_sem_urbano
+
+# 3. CÁLCULO OU CARREGAMENTO EM CACHE DAS DISTÂNCIAS BORDA-A-BORDA #
+
+maior_d_ref = max(max(escalas) for escalas in ESPECIES_ESCALAS.values())
+k_min = -math.log(PROB_NA_DISTANCIA_REF) / float(maior_d_ref)
+DIST_MAX_BUSCA = -math.log(PROB_CORTE_MIN) / k_min  # Raio máximo onde p >= 0.05
+
+usar_cache = False
+#reutiliza cache de outros processamentos
+if os.path.exists(ARQUIVO_CACHE_DIST):
+    dados_cache = np.load(ARQUIVO_CACHE_DIST)
+    if dados_cache['n_nos'] == N and dados_cache['raio_max'] >= DIST_MAX_BUSCA:
+        u_arr = dados_cache['u']
+        v_arr = dados_cache['v']
+        d_arr = dados_cache['d']
+        usar_cache = True
+        print(f"Cache de distâncias carregado instantaneamente! ({len(d_arr)} pares).")
+if not usar_cache:
+    print(f"Calculando distâncias borda-a-borda (raio até {DIST_MAX_BUSCA:.0f} m)...")
+    t_d = time.time()
+    u_list, v_list, d_list = [], [], []
+    for idx_u, nid_u in enumerate(ids_ordenados):
+        if idx_u % 500 == 0:
+            QApplication.processEvents()
+        geom_u = geometrias[nid_u]
+        bbox = geom_u.boundingBox()
+        bbox.grow(DIST_MAX_BUSCA)
+        for cand_fid in spatial_index.intersects(bbox):
+            nid_v = fid_para_id.get(cand_fid)
+            if nid_v is not None and nid_u < nid_v:
+                dist = geom_u.distance(geometrias[nid_v])
+                if dist <= DIST_MAX_BUSCA:
+                    idx_v = id_para_idx[nid_v]
+                    u_list.append(idx_u)
+                    v_list.append(idx_v)
+                    d_list.append(dist)
+    u_arr = np.array(u_list, dtype=np.int32)
+    v_arr = np.array(v_list, dtype=np.int32)
+    d_arr = np.array(d_list, dtype=np.float64)
+    np.savez_compressed(ARQUIVO_CACHE_DIST, u=u_arr, v=v_arr, d=d_arr, n_nos=N, raio_max=DIST_MAX_BUSCA)
+    print(f"Distâncias calculadas e salvas em cache em {time.time() - t_d:.1f}s ({len(d_arr)} pares).")
+
+
+# 4. MOTOR VETORIZADO EM C (SCIPY DIJKSTRA + ÁLGEBRA MATRICIAL NUMPY) #
+
+def calcular_metricas_grafo(indices_ativos, pesos_arestas, arestas_binarias):
+    """Calcula numerador PC, fluxo direto urbano e m_eff em milissegundos usando matrizes esparsas em C."""
+    n_sub = len(indices_ativos)
+    areas_sub = vetor_areas[indices_ativos]
+    
+    # Mapeia índices globais para sub-índices [0..n_sub-1]
+    mapa_sub = np.full(N, -1, dtype=np.int32)
+    mapa_sub[indices_ativos] = np.arange(n_sub, dtype=np.int32)
+    su = mapa_sub[u_arr]
+    sv = mapa_sub[v_arr]
+    validos = (su != -1) & (sv != -1) & (pesos_arestas < np.inf)
+    su_v = su[validos]
+    sv_v = sv[validos]
+    w_v = pesos_arestas[validos]
+
+    # Constrói matriz esparsa simétrica
+    linhas = np.concatenate([su_v, sv_v])
+    colunas = np.concatenate([sv_v, su_v])
+    dados = np.concatenate([w_v, w_v])
+    grafo_csr = csr_matrix((dados, (linhas, colunas)), shape=(n_sub, n_sub))
+    
+    # Dijkstra em C compilado para todos os pares simultaneamente
+    dist_matrix = dijkstra(csgraph=grafo_csr, directed=False, unweighted=False)
+    
+    # Converte custos (-ln(p)) de volta para probabilidades máximas p_ij* = exp(-custo)
+    prob_matrix = np.exp(-dist_matrix)
+    
+    # Produto matricial vetorizado: a^T * P * a = sum_i sum_j (a_i * a_j * p_ij*)
+    numerador_pc = float(areas_sub @ prob_matrix @ areas_sub)
+    
+    # Calcula fluxo envolvendo nós urbanos (apenas quando avaliando a paisagem total)
+    fluxo_urb = 0.0
+    if n_sub == N:
+        np.fill_diagonal(prob_matrix, 0.0)  # Remove diagonal (intramancha)
+        # Soma linhas/colunas onde origem OU destino é urbano
+        p_urb = prob_matrix.copy()
+        mascara_nao_urb_par = np.outer(mask_sem_urbano, mask_sem_urbano)
+        p_urb[mascara_nao_urb_par] = 0.0
+        fluxo_urb = float(areas_sub @ p_urb @ areas_sub)
+
+    # Effective Mesh Size funcional (componentes conexos dentro do limiar binário)
+    bin_validos = (su != -1) & (sv != -1) & arestas_binarias
+    bu = su[bin_validos]
+    bv = sv[bin_validos]
+    grafo_bin = csr_matrix((np.ones(len(bu)*2), (np.concatenate([bu, bv]), np.concatenate([bv, bu]))), shape=(n_sub, n_sub))
+    n_comps, labels = connected_components(csgraph=grafo_bin, directed=False)
+    areas_clusters = np.bincount(labels, weights=areas_sub)
+    meff_ha = float(np.sum(areas_clusters ** 2)) / AREA_PAISAGEM_HA
+
+    return numerador_pc, fluxo_urb, meff_ha
+
+
+# 5. EXECUÇÃO MULTIESCALAR E EXPORTAÇÃO CSV #
+
+al2 = AREA_PAISAGEM_HA ** 2
+soma_intra_urbano = float(np.sum(vetor_areas[mask_apenas_urbano] ** 2))
+idx_todos = np.arange(N, dtype=np.int32)
+idx_sem_urb = np.where(mask_sem_urbano)[0].astype(np.int32)
+resultados = []
+print("\nCalculando métricas em C/NumPy...")
+for especie, escalas in ESPECIES_ESCALAS.items():
+    for d_ref in escalas:
+        t_rodada = time.time()
+        k = -math.log(PROB_NA_DISTANCIA_REF) / float(d_ref)
+        d_corte = -math.log(PROB_CORTE_MIN) / k
+        pesos = np.where(d_arr <= d_corte, k * d_arr, np.inf)
+        binarias = (d_arr <= d_ref)
+        num_tot, fluxo_urb, meff_tot = calcular_metricas_grafo(idx_todos, pesos, binarias)
+        num_sem, _, meff_sem = calcular_metricas_grafo(idx_sem_urb, pesos, binarias)
+        pc_tot = num_tot / al2
+        pc_sem = num_sem / al2
+        eca_tot = math.sqrt(num_tot)
+        eca_sem = math.sqrt(num_sem)
+        queda_num = num_tot - num_sem
+        delta_pc_pct = 100.0 * (queda_num / num_tot) if num_tot > 0 else 0.0
+        delta_eca_ha = eca_tot - eca_sem
+        delta_eca_pct = 100.0 * (delta_eca_ha / eca_tot) if eca_tot > 0 else 0.0
+        dpc_intra_pct = 100.0 * (soma_intra_urbano / num_tot) if num_tot > 0 else 0.0
+        dpc_flux_pct = 100.0 * (fluxo_urb / num_tot) if num_tot > 0 else 0.0
+        dpc_conn_pct = max(0.0, delta_pc_pct - dpc_intra_pct - dpc_flux_pct)
+        resultados.append({
+            'Especie': especie,
+            'Escala_Ref_m': d_ref,
+            'Prob_Ref': PROB_NA_DISTANCIA_REF,
+            'PC_Total': round(pc_tot, 8),
+            'PC_Sem_Urbanos': round(pc_sem, 8),
+            'Delta_PC_Urbano_pct': round(delta_pc_pct, 4),
+            'dPC_Intra_Urbano_pct': round(dpc_intra_pct, 4),
+            'dPC_Flux_Urbano_pct': round(dpc_flux_pct, 4),
+            'dPC_Connector_Urbano_pct': round(dpc_conn_pct, 4),
+            'ECA_Total_ha': round(eca_tot, 2),
+            'ECA_Sem_Urbanos_ha': round(eca_sem, 2),
+            'Perda_ECA_ha': round(delta_eca_ha, 2),
+            'Perda_ECA_pct': round(delta_eca_pct, 4),
+            'meff_Total_ha': round(meff_tot, 2),
+            'meff_Sem_Urbanos_ha': round(meff_sem, 2),
+            'Perda_meff_ha': round(meff_tot - meff_sem, 2)
+        })
+        print(f"-> {especie} ({d_ref}m) concluído em {time.time() - t_rodada:.2f}s | Perda PC: {delta_pc_pct:.3f}% | Perda ECA: {delta_eca_ha:.1f} ha")
+
+with open(ARQUIVO_CSV, mode='w', newline='', encoding='utf-8-sig') as f:
+    writer = csv.DictWriter(f, fieldnames=resultados[0].keys(), delimiter=';')
+    writer.writeheader()
+    writer.writerows(resultados)
+print(f"\nSUCESSO! CSV salvo em: {ARQUIVO_CSV}")
+print(f"Tempo total das 9 rodadas: {time.time() - t_inicio:.2f} segundos.")
