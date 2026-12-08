@@ -1,0 +1,385 @@
+'''
+Código auxiliar gerado com suporte do Google Gemini (versão 4 Hydrogen)
+Código aplicado no terminal python do QGIS 3.44.13
+Data: 01/12/2026 | Prompt: "utilizando o texto no artigo https://doi.org/10.1007/s10980-011-9667-2 
+como eferencia inicial, me ajude a contruir um codigo utilizando ferramentas do QGIS (preferencialmente ferramentas 
+nativas) para a conectividade ecologica utilizando uma abordagem multi escalar com as especies Chiroxiphia caudata, 
+Pyriglena leucoptera e Xiphorhynchus fuscus. Inclua outras metricas importantes para uma analise de conectividade
+ecologica como effective mesh size, e within-patch connectivity. Considere que minha analise é totalmente baseada 
+em dados coletados de outros artigos, portanto nao estou trabalhando com amostras e sim com dados espaciais apenas, 
+em conjunto com dados de dispersão e tamanho de habitats das especies, considere o objetivo de comparar dois grafos 
+de fragmentos, um da paisagem total e outro sem os fragmentos urbanos (utilizando um buffer de 200 metros em torno 
+da classificação urbana e retirando os fragmentos dentro deste buffer), para comparar a conectividade da paisagem 
+com e sem os fragmentos urbanos. Considere a camada de resistencia de cada especie para o calculo da distancia maxima
+possivel e para os calculos do caminho de custo minimo entre dois conjuntos de fragmentos especificos. Me ajude a 
+otimizar o codigo, pois são mais de 7500 fragmentos"
+Revisado e adaptado pela autora.
+'''
+import os
+import gc
+import math
+import time
+import csv
+import numpy as np
+from osgeo import gdal, ogr
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import dijkstra, connected_components
+from qgis.core import QgsProject, QgsField, QgsVectorLayer, QgsFeature, QgsGeometry, QgsPointXY
+from PyQt5.QtCore import QVariant
+from PyQt5.QtWidgets import QApplication
+
+# 1. PARÂMETROS DE ENTRADA
+
+CAMADA_TOTAL = 'insira_a_camada_contendo_todos_os_fragmentos_florestais'
+CAMADA_SEM_URBANOS = 'insira_a_camada_contendo_os_fragmentos_florestais_exceto_fragmentos_urbanos'
+CAMADA_LINHAS = ''insira_camada_gerada_pela_ferramenta_de_linha_mais_curta_entre_feicoes'
+CAMADA_FRAG_UC1 = 'insira_camada_com_os_fragmentos_que_tem_interseccao_com_a_FLONA'
+CAMADA_FRAG_UC2 = 'insira_camada_com_os_fragmentos_que_tem_interseccao_com_a_APA'
+CAMPO_ID = 'fid'
+CAMPO_AREA_HA = 'area_ha'
+COLUNA_ID_ORIGEM = 'fid'
+COLUNA_ID_DESTINO = 'fid_2'
+AREA_PAISAGEM_HA = 277432.55
+RASTERS_RESISTENCIA = {
+    'Pyriglena_leucoptera': 'mapa_resistencia_P_leucoptera',
+    'Chiroxiphia_caudata':  'mapa_de_resistencia_C_caudata',
+    'Xiphorhynchus_fuscus': 'mapa_resistencia_X_fuscus'
+}
+RESISTENCIA_PIXEL_MATRIZ_ABERTA = 100.0
+RESISTENCIA_MINIMA_MATRIZ = 10.0
+RESISTENCIA_CLASSE_FLORESTA = 1.0
+TAMANHO_PIXEL_METROS = 9.49
+PROB_NA_DISTANCIA_REF = 0.05
+LIMITE_PESO_DIJKSTRA = -math.log(0.0001)
+ESPECIES_ESCALAS = {
+    'Pyriglena_leucoptera': [60, 90, 120],
+    'Chiroxiphia_caudata':  [130, 195, 260],
+    'Xiphorhynchus_fuscus': [145, 218, 290]
+}
+PASTA_SAIDA = "C:\\Users\\Downloads\\metricas_paisagem"
+CSV_METRICAS = os.path.join(PASTA_SAIDA, 'resultados_resistencia_rigoroso(d_05,filtra_linhas_que_cruzam_frags,sem_megabloco).csv')
+CSV_UCS = os.path.join(PASTA_SAIDA, 'caminhos_e_gargalos_UCs(d_05,filtra_linhas_que_cruzam_frags,sem_megabloco).csv')
+ARQUIVO_CACHE = os.path.join(PASTA_SAIDA, 'cache_linhas_2900m_ogr.npz')
+
+# 2. CARREGAMENTO DOS POLÍGONOS E CACHE DE LINHAS #
+
+t_inicio = time.time()
+os.makedirs(PASTA_SAIDA, exist_ok=True)
+projeto = QgsProject.instance()
+def obter_camada(nome):
+    lst = projeto.mapLayersByName(nome)
+    if not lst:
+        raise Exception(f"ERRO: Camada '{nome}' não encontrada.")
+    return lst[0]
+lyr_tot = obter_camada(CAMADA_TOTAL)
+lyr_sem = obter_camada(CAMADA_SEM_URBANOS)
+lyr_lin = obter_camada(CAMADA_LINHAS)
+lyr_uc1 = obter_camada(CAMADA_FRAG_UC1)
+lyr_uc2 = obter_camada(CAMADA_FRAG_UC2)
+idx_id_tot = lyr_tot.fields().indexOf(CAMPO_ID)
+idx_area_tot = lyr_tot.fields().indexOf(CAMPO_AREA_HA)
+idx_id_sem = lyr_sem.fields().indexOf(CAMPO_ID)
+areas_dict, id_para_fid = {}, {}
+for feat in lyr_tot.getFeatures():
+    nid = int(feat[idx_id_tot])
+    geom = feat.geometry()
+    if geom and not geom.isEmpty():
+        areas_dict[nid] = float(feat[idx_area_tot]) if idx_area_tot != -1 else (geom.area() / 10000.0)
+        id_para_fid[nid] = feat.id()
+ids_ordenados = sorted(areas_dict.keys())
+N = len(ids_ordenados)
+id_para_idx = {nid: i for i, nid in enumerate(ids_ordenados)}
+vetor_areas = np.array([areas_dict[nid] for nid in ids_ordenados], dtype=np.float64)
+ids_sem_set = {int(f[idx_id_sem]) for f in lyr_sem.getFeatures() if int(f[idx_id_sem]) in id_para_idx}
+mask_sem_urbano = np.array([nid in ids_sem_set for nid in ids_ordenados], dtype=bool)
+mask_apenas_urbano = ~mask_sem_urbano
+#idx_todos = np.arange(N, dtype=np.int32)
+#idx_sem_urb = np.where(mask_sem_urbano)[0].astype(np.int32)
+# Identifica automaticamente o maior fragmento da paisagem (megabloco)
+idx_megabloco = int(np.argmax(vetor_areas))
+area_megabloco = float(vetor_areas[idx_megabloco])
+print(f"Megabloco identificado: fid={ids_ordenados[idx_megabloco]} ({area_megabloco:.2f} ha) — EXCLUÍDO desta rodada.")
+mask_sem_mega = np.ones(N, dtype=bool)
+mask_sem_mega[idx_megabloco] = False
+# Atualiza os grupos ativos para ignorarem o megabloco
+idx_todos = np.where(mask_sem_mega)[0].astype(np.int32)
+idx_sem_urb = np.where(mask_sem_urbano & mask_sem_mega)[0].astype(np.int32)
+def ler_idxs_uc(camada):
+    c_idx = camada.fields().indexOf(CAMPO_ID)
+    return sorted([id_para_idx[int(f[c_idx])] for f in camada.getFeatures() if int(f[c_idx]) in id_para_idx])
+idxs_uc1 = ler_idxs_uc(lyr_uc1)
+idxs_uc2 = ler_idxs_uc(lyr_uc2)
+maior_d_ref = max(max(esc) for esc in ESPECIES_ESCALAS.values())
+maior_custo_ref = (float(maior_d_ref) / TAMANHO_PIXEL_METROS) * RESISTENCIA_PIXEL_MATRIZ_ABERTA
+teto_fisico_metros = (maior_custo_ref / max(1e-6, RESISTENCIA_MINIMA_MATRIZ)) * TAMANHO_PIXEL_METROS
+if os.path.exists(ARQUIVO_CACHE):
+    c_data = np.load(ARQUIVO_CACHE)
+    filtro_teto = c_data['dist'] <= (teto_fisico_metros + 1.0)
+    u_arr, v_arr = c_data['u'][filtro_teto], c_data['v'][filtro_teto]
+    x1_arr, y1_arr = c_data['x1'][filtro_teto], c_data['y1'][filtro_teto]
+    x2_arr, y2_arr = c_data['x2'][filtro_teto], c_data['y2'][filtro_teto]
+    dist_euc_arr = c_data['dist'][filtro_teto]
+    M = len(u_arr)
+else:
+    fonte_dados = lyr_lin.source().split('|')[0]
+    ds_ogr = ogr.Open(fonte_dados, 0)
+    nome_sub = lyr_lin.name()
+    layer_ogr = ds_ogr.GetLayerByName(nome_sub) if ds_ogr.GetLayerByName(nome_sub) else ds_ogr.GetLayer(0)
+    defn = layer_ogr.GetLayerDefn()
+    layer_ogr.SetIgnoredFields([defn.GetFieldDefn(i).GetName() for i in range(defn.GetFieldCount())
+                                if defn.GetFieldDefn(i).GetName() not in (COLUNA_ID_ORIGEM, COLUNA_ID_DESTINO)])
+    pares_vistos = set()
+    u_l, v_l, x1_l, y1_l, x2_l, y2_l, d_l = [], [], [], [], [], [], []
+    for feat in layer_ogr:
+        id_o, id_d = feat.GetField(COLUNA_ID_ORIGEM), feat.GetField(COLUNA_ID_DESTINO)
+        if id_o is None or id_d is None or id_o == id_d:
+            continue
+        iu, iv = id_para_idx.get(int(id_o)), id_para_idx.get(int(id_d))
+        if iu is None or iv is None:
+            continue
+        chave = (iu, iv) if iu < iv else (iv, iu)
+        if chave in pares_vistos:
+            continue
+        geom_ogr = feat.GetGeometryRef()
+        dist_m = geom_ogr.Length() if geom_ogr else 1e9
+        if dist_m > teto_fisico_metros:
+            continue
+        pares_vistos.add(chave)
+        if geom_ogr.GetGeometryCount() > 0:
+            geom_ogr = geom_ogr.GetGeometryRef(0)
+        p0, p1 = geom_ogr.GetPoint(0), geom_ogr.GetPoint(geom_ogr.GetPointCount() - 1)
+        u_l.append(chave[0]); v_l.append(chave[1]); x1_l.append(p0[0]); y1_l.append(p0[1]); x2_l.append(p1[0]); y2_l.append(p1[1]); d_l.append(dist_m)
+    ds_ogr = None
+    u_arr, v_arr = np.array(u_l, dtype=np.int32), np.array(v_l, dtype=np.int32)
+    x1_arr, y1_arr = np.array(x1_l, dtype=np.float64), np.array(y1_l, dtype=np.float64)
+    x2_arr, y2_arr = np.array(x2_l, dtype=np.float64), np.array(y2_l, dtype=np.float64)
+    dist_euc_arr = np.array(d_l, dtype=np.float64)
+    M = len(u_arr)
+    np.savez_compressed(ARQUIVO_CACHE, u=u_arr, v=v_arr, x1=x1_arr, y1=y1_arr, x2=x2_arr, y2=y2_arr, dist=dist_euc_arr, n_nos=N, teto_m=teto_fisico_metros)
+print(f"[INÍCIO - {time.time() - t_inicio:.2f}s] N={N} fragmentos | M={M} linhas até {teto_fisico_metros:.0f}m.")
+
+# 3. FUNÇÕES AUXILIARES RÁPIDAS #
+
+def integrar_custo_raster(nome_raster):
+    t_r = time.time()
+    ds = gdal.Open(obter_camada(nome_raster).source())
+    banda = ds.GetRasterBand(1)
+    nodata = banda.GetNoDataValue()
+    arr_raster = banda.ReadAsArray().astype(np.float32)
+    gt = ds.GetGeoTransform()
+    n_rows, n_cols = arr_raster.shape
+    ds = None
+    if nodata is not None:
+        arr_raster[arr_raster == nodata] = RESISTENCIA_PIXEL_MATRIZ_ABERTA
+    arr_raster[arr_raster <= 0] = RESISTENCIA_PIXEL_MATRIZ_ABERTA
+    custos = np.zeros(M, dtype=np.float32)
+    n_passos = np.maximum(1, np.ceil(dist_euc_arr / TAMANHO_PIXEL_METROS)).astype(np.int32)
+    fator = ((dist_euc_arr / n_passos) / TAMANHO_PIXEL_METROS).astype(np.float32)
+    for ini in range(0, M, 15000):
+        fim = min(M, ini + 15000)
+        np_sub = n_passos[ini:fim]
+        max_p = int(np.max(np_sub))
+        grade = np.arange(max_p, dtype=np.float64)[None, :]
+        mask_v = grade < np_sub[:, None]
+        t_mat = (grade + 0.5) / np_sub[:, None]
+        xs = x1_arr[ini:fim, None] + t_mat * (x2_arr[ini:fim, None] - x1_arr[ini:fim, None])
+        ys = y1_arr[ini:fim, None] + t_mat * (y2_arr[ini:fim, None] - y1_arr[ini:fim, None])
+        cols = np.clip(((xs - gt[0]) / gt[1]).astype(np.int32), 0, n_cols - 1)
+        rows = np.clip(((ys - gt[3]) / gt[5]).astype(np.int32), 0, n_rows - 1)
+        vals = arr_raster[rows, cols]
+        vals[~mask_v] = 0.0
+        c_bloco = np.sum(vals, axis=1) * fator[ini:fim]
+        if max_p >= 4:
+            miolo = (grade >= 1) & (grade <= (np_sub[:, None] - 2))
+            c_bloco[np.any(miolo & (vals <= RESISTENCIA_CLASSE_FLORESTA), axis=1)] = np.inf
+        custos[ini:fim] = c_bloco
+    custos[dist_euc_arr == 0] = 0.0
+    print(f"   -> Raster '{nome_raster}' integrado em {time.time() - t_r:.2f}s.")
+    return custos
+def avaliar_rede(indices_ativos, pesos_arestas, arestas_binarias):
+    n_sub = len(indices_ativos)
+    areas_sub = vetor_areas[indices_ativos]
+    mapa_sub = np.full(N, -1, dtype=np.int32)
+    mapa_sub[indices_ativos] = np.arange(n_sub, dtype=np.int32)
+    su, sv = mapa_sub[u_arr], mapa_sub[v_arr]
+    validos = (su != -1) & (sv != -1) & (pesos_arestas < np.inf)
+    grafo_csr = csr_matrix((np.concatenate([pesos_arestas[validos], pesos_arestas[validos]]),
+                            (np.concatenate([su[validos], sv[validos]]), np.concatenate([sv[validos], su[validos]]))),
+                           shape=(n_sub, n_sub), dtype=np.float32)
+    dist_matrix = dijkstra(csgraph=grafo_csr, directed=False, limit=LIMITE_PESO_DIJKSTRA).astype(np.float32)
+    prob_f64 = np.exp(-dist_matrix).astype(np.float64)
+    del dist_matrix
+    numerador_pc = float(areas_sub @ prob_f64 @ areas_sub)
+    fluxo_urb = 0.0
+    if n_sub == len(idx_todos):
+        np.fill_diagonal(prob_f64, 0.0)
+        sub_sem_urb = mask_sem_urbano[indices_ativos]
+        prob_f64[np.outer(sub_sem_urb, sub_sem_urb)] = 0.0
+        fluxo_urb = float(areas_sub @ prob_f64 @ areas_sub)
+    del prob_f64
+    bin_val = (su != -1) & (sv != -1) & arestas_binarias
+    bu, bv = su[bin_val], sv[bin_val]
+    grafo_bin = csr_matrix((np.ones(len(bu)*2, dtype=np.int8), (np.concatenate([bu, bv]), np.concatenate([bv, bu]))), shape=(n_sub, n_sub))
+    n_comps, labels = connected_components(csgraph=grafo_bin, directed=False)
+    areas_clusters = np.bincount(labels, weights=areas_sub)
+    return numerador_pc, fluxo_urb, float(np.sum(areas_clusters**2))/AREA_PAISAGEM_HA, int(n_comps), float(np.max(areas_clusters))
+def contar_rotas_disjuntas_rapido(su, sv, cu, max_rotas=20):
+    """Conta corredores independentes sem usar maximum_flow lento (< 0.05s)."""
+    set1, set2 = set(idxs_uc1), set(idxs_uc2)
+    nos_bloqueados = set()
+    rotas = 0
+    while rotas < max_rotas:
+        mask_ok = (~np.isin(su, list(nos_bloqueados))) & (~np.isin(sv, list(nos_bloqueados)))
+        if not np.any(mask_ok):
+            break
+        s_u, s_v, s_c = su[mask_ok], sv[mask_ok], cu[mask_ok]
+        g = csr_matrix((np.concatenate([s_c, s_c]), (np.concatenate([s_u, s_v]), np.concatenate([s_v, s_u]))), shape=(N, N), dtype=np.float32)
+        d_mat, preds = dijkstra(g, directed=False, indices=idxs_uc1, return_predecessors=True)
+        sub = d_mat[:, idxs_uc2]
+        if np.isinf(np.min(sub)):
+            break
+        rotas += 1
+        pi, pj = np.unravel_index(np.argmin(sub), sub.shape)
+        curr = idxs_uc2[pj]
+        orig = idxs_uc1[pi]
+        pl = preds[pi]
+        interm = []
+        while curr != -9999 and curr != orig:
+            if curr not in set1 and curr not in set2:
+                interm.append(curr)
+            curr = int(pl[curr])
+        if not interm:
+            break
+        nos_bloqueados.update(interm)
+    return rotas
+
+# 4. EXECUÇÃO DAS 3 ESPÉCIES E 9 ESCALAS #
+
+al2 = AREA_PAISAGEM_HA ** 2
+soma_intra_urbano = float(np.sum(vetor_areas[mask_apenas_urbano] ** 2))
+resultados, resultados_ucs, feicoes_mapa_ucs = [], [], []
+alcance_final_nos = np.zeros(N, dtype=np.int32)
+mapa_par_linha = {(min(u_arr[i], v_arr[i]), max(u_arr[i], v_arr[i])): i for i in range(M)}
+for especie, escalas in ESPECIES_ESCALAS.items():
+    print(f"\n--- ESPÉCIE: {especie} ---")
+    custo_arr = integrar_custo_raster(RASTERS_RESISTENCIA[especie])
+    for idx_esc, d_ref in enumerate(escalas):
+        t_esc = time.time()
+        QApplication.processEvents()
+        custo_ref = (float(d_ref) / TAMANHO_PIXEL_METROS) * RESISTENCIA_PIXEL_MATRIZ_ABERTA
+        k = -math.log(PROB_NA_DISTANCIA_REF) / custo_ref
+        ativas = (custo_arr <= custo_ref)
+        pesos = np.where(ativas, k * custo_arr, np.inf).astype(np.float32)
+        num_tot, fluxo_urb, meff_tot, nc_tot, lcc_tot = avaliar_rede(idx_todos, pesos, ativas)
+        num_sem, _, meff_sem, nc_sem, lcc_sem = avaliar_rede(idx_sem_urb, pesos, ativas)
+        pc_tot, pc_sem = num_tot / al2, num_sem / al2
+        eca_tot, eca_sem = math.sqrt(num_tot), math.sqrt(num_sem)
+        delta_pc_pct = 100.0 * ((num_tot - num_sem) / num_tot) if num_tot > 0 else 0.0
+        dpc_intra_pct = 100.0 * (soma_intra_urbano / num_tot) if num_tot > 0 else 0.0
+        dpc_flux_pct = 100.0 * (fluxo_urb / num_tot) if num_tot > 0 else 0.0
+        dpc_conn_pct = max(0.0, delta_pc_pct - dpc_intra_pct - dpc_flux_pct)
+        resultados.append({
+            'Especie': especie, 'Escala_m': d_ref, 'Custo_Ref_Max': round(custo_ref, 2),
+            'PC_Total': round(pc_tot, 8), 'PC_Sem_Urbanos': round(pc_sem, 8),
+            'Delta_PC_Urbano_pct': round(delta_pc_pct, 4), 'dPC_Intra_Urbano_pct': round(dpc_intra_pct, 4),
+            'dPC_Flux_Urbano_pct': round(dpc_flux_pct, 4), 'dPC_Connector_Urbano_pct': round(dpc_conn_pct, 4),
+            'ECA_Total_ha': round(eca_tot, 2), 'Perda_ECA_ha': round(eca_tot - eca_sem, 2),
+            'meff_Total_ha': round(meff_tot, 2), 'Perda_meff_ha': round(meff_tot - meff_sem, 2),
+            'Componentes_Total': nc_tot, 'Componentes_Sem_Urb': nc_sem,
+            'Maior_Bloco_Total_ha': round(lcc_tot, 2), 'Maior_Bloco_Sem_Urb_ha': round(lcc_sem, 2)
+        })
+        # Análise das UCs (rápida!)
+        su, sv, cu, du = u_arr[ativas], v_arr[ativas], custo_arr[ativas], dist_euc_arr[ativas]
+        g_custo_uc = csr_matrix((np.concatenate([cu, cu]), (np.concatenate([su, sv]), np.concatenate([sv, su]))), shape=(N, N), dtype=np.float32)
+        g_dist_uc = csr_matrix((np.concatenate([du, du]), (np.concatenate([su, sv]), np.concatenate([sv, su]))), shape=(N, N), dtype=np.float32)
+        _, labels_comp = connected_components(g_custo_uc, directed=False)
+        nos_uc1 = np.isin(labels_comp, list({labels_comp[i] for i in idxs_uc1}))
+        nos_uc2 = np.isin(labels_comp, list({labels_comp[i] for i in idxs_uc2}))
+        area_uc1_ha, area_uc2_ha = float(np.sum(vetor_areas[nos_uc1])), float(np.sum(vetor_areas[nos_uc2]))
+        if np.any(nos_uc1 & nos_uc2):
+            dist_mat_uc, preds_uc = dijkstra(g_custo_uc, directed=False, indices=idxs_uc1, return_predecessors=True)
+            sub_custos = dist_mat_uc[:, idxs_uc2]
+            min_custo_uc = float(np.min(sub_custos))
+            pos_i, pos_j = np.unravel_index(np.argmin(sub_custos), sub_custos.shape)
+            orig_i, dest_i = idxs_uc1[pos_i], idxs_uc2[pos_j]
+            preds_l = preds_uc[pos_i]
+            caminho = []
+            curr = dest_i
+            while curr != -9999 and curr != orig_i:
+                caminho.append(curr)
+                curr = int(preds_l[curr])
+            caminho.append(orig_i)
+            caminho.reverse()
+            dist_m_tot = sum(float(g_dist_uc[caminho[s], caminho[s+1]]) for s in range(len(caminho)-1))
+            ids_rota = [ids_ordenados[i] for i in caminho]
+            n_stepping = max(0, len(ids_rota) - 2)
+            rota_str = " -> ".join(map(str, ids_rota))
+            n_rotas = contar_rotas_disjuntas_rapido(su, sv, cu)
+            if idx_esc == 2:
+                for s in range(len(caminho) - 1):
+                    li = mapa_par_linha[(min(caminho[s], caminho[s+1]), max(caminho[s], caminho[s+1]))]
+                    feicoes_mapa_ucs.append(('Rota_Otima', especie, d_ref, int(ids_ordenados[caminho[s]]), int(ids_ordenados[caminho[s+1]]),
+                                             round(float(custo_arr[li]), 1), round(custo_ref, 1), round(float(dist_euc_arr[li]), 1),
+                                             float(x1_arr[li]), float(y1_arr[li]), float(x2_arr[li]), float(y2_arr[li])))
+            resultados_ucs.append({
+                'Especie': especie, 'Escala_m': d_ref, 'Status': 'CONECTADAS',
+                'Orcamento_Max_Custo': round(custo_ref, 1), 'Custo_Acumulado_Rota': round(min_custo_uc, 1),
+                'Distancia_Intervalos_m': round(dist_m_tot, 1), 'Qtd_Stepping_Stones': n_stepping,
+                'Qtd_Rotas_Independentes': n_rotas, 'Frags_Alcancados_UC1': int(np.sum(nos_uc1)),
+                'Area_Acessivel_UC1_ha': round(area_uc1_ha, 2), 'Frags_Alcancados_UC2': int(np.sum(nos_uc2)),
+                'Area_Acessivel_UC2_ha': round(area_uc2_ha, 2), 'Gargalo_ou_Rota_IDs': rota_str
+            })
+            status_str = f"CONECTADAS (Custo={min_custo_uc:.1f} | Dist={dist_m_tot:.0f}m | Saltos={n_stepping} | Rotas={n_rotas})"
+        else:
+            ponte_dir = (((nos_uc1[u_arr] & nos_uc2[v_arr]) | (nos_uc2[u_arr] & nos_uc1[v_arr])) & (custo_arr < np.inf))
+            idxs_p = np.where(ponte_dir)[0]
+            if len(idxs_p) > 0:
+                melhor_p = idxs_p[np.argmin(custo_arr[idxs_p])]
+                c_garg, d_garg = float(custo_arr[melhor_p]), float(dist_euc_arr[melhor_p])
+                id_a, id_b = int(ids_ordenados[u_arr[melhor_p]]), int(ids_ordenados[v_arr[melhor_p]])
+                info_gargalo = f"Bloqueado entre fid {id_a} e {id_b} (Custo={c_garg:.1f} > Max={custo_ref:.1f}, Dist={d_garg:.0f}m)"
+                if idx_esc == 2:
+                    feicoes_mapa_ucs.append(('Gargalo_Bloqueio', especie, d_ref, id_a, id_b, round(c_garg, 1), round(custo_ref, 1), round(d_garg, 1),
+                                             float(x1_arr[melhor_p]), float(y1_arr[melhor_p]), float(x2_arr[melhor_p]), float(y2_arr[melhor_p])))
+            else:
+                d_garg = np.inf
+                info_gargalo = "Sem elo direto entre fronteiras"
+            resultados_ucs.append({
+                'Especie': especie, 'Escala_m': d_ref, 'Status': 'DESCONECTADAS',
+                'Orcamento_Max_Custo': round(custo_ref, 1), 'Custo_Acumulado_Rota': 'Infinito',
+                'Distancia_Intervalos_m': round(d_garg, 1) if not np.isinf(d_garg) else 'N/A',
+                'Qtd_Stepping_Stones': 0, 'Qtd_Rotas_Independentes': 0,
+                'Frags_Alcancados_UC1': int(np.sum(nos_uc1)), 'Area_Acessivel_UC1_ha': round(area_uc1_ha, 2),
+                'Frags_Alcancados_UC2': int(np.sum(nos_uc2)), 'Area_Acessivel_UC2_ha': round(area_uc2_ha, 2),
+                'Gargalo_ou_Rota_IDs': info_gargalo
+            })
+            status_str = f"DESCONECTADAS | {info_gargalo}"
+        if especie == 'Xiphorhynchus_fuscus' and idx_esc == 2:
+            alcance_final_nos[nos_uc1] += 1
+            alcance_final_nos[nos_uc2] += 2
+        print(f"   -> Escala {d_ref}m ({time.time() - t_esc:.2f}s) | Perda PC={delta_pc_pct:.3f}% | UCs: {status_str}")
+        gc.collect()
+# Salva CSVs, Alcance_UC e Camada de Rotas
+provider = lyr_tot.dataProvider()
+if lyr_tot.fields().indexOf('Alcance_UC') == -1:
+    provider.addAttributes([QgsField('Alcance_UC', QVariant.Int)])
+    lyr_tot.updateFields()
+col_alc = lyr_tot.fields().indexOf('Alcance_UC')
+provider.changeAttributeValues({id_para_fid[ids_ordenados[i]]: {col_alc: int(alcance_final_nos[i])} for i in range(N)})
+lyr_tot.updateFields()
+lyr_mapa = QgsVectorLayer(f"LineString?crs={lyr_tot.crs().authid()}", "Rotas_e_Gargalos_UCs", "memory")
+pr_m = lyr_mapa.dataProvider()
+pr_m.addAttributes([QgsField("Tipo", QVariant.String), QgsField("Especie", QVariant.String), QgsField("Escala_m", QVariant.Int),
+                    QgsField("FID_A", QVariant.Int), QgsField("FID_B", QVariant.Int), QgsField("Custo_Elo", QVariant.Double),
+                    QgsField("Custo_Max", QVariant.Double), QgsField("Dist_m", QVariant.Double)])
+lyr_mapa.updateFields()
+feats_m = []
+for (tp, esp, esc, fa, fb, ce, cm, dm, x1, y1, x2, y2) in feicoes_mapa_ucs:
+    f = QgsFeature(); f.setGeometry(QgsGeometry.fromPolylineXY([QgsPointXY(x1, y1), QgsPointXY(x2, y2)]))
+    f.setAttributes([tp, esp, esc, fa, fb, ce, cm, dm]); feats_m.append(f)
+pr_m.addFeatures(feats_m); lyr_mapa.updateFields(); projeto.addMapLayer(lyr_mapa)
+with open(CSV_METRICAS, mode='w', newline='', encoding='utf-8-sig') as f:
+    w = csv.DictWriter(f, fieldnames=resultados[0].keys(), delimiter=';'); w.writeheader(); w.writerows(resultados)
+with open(CSV_UCS, mode='w', newline='', encoding='utf-8-sig') as f:
+    w = csv.DictWriter(f, fieldnames=resultados_ucs[0].keys(), delimiter=';'); w.writeheader(); w.writerows(resultados_ucs)
+print(f"\nSCRIPT 1 CONCLUÍDO EM {time.time() - t_inicio:.2f}s!")
