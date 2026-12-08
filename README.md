@@ -7,7 +7,7 @@ Requisitos:
 - versão QGIS com suporte a PyQGIS e PyQt5, projeto aberto contendo as camadas vetoriais e rasters configurados.
 - Bibliotecas Python no ambiente do QGIS: `numpy`, `scipy`, `osgeo` (`gdal`, `ogr`).
 
-O script executa um fluxo em quatro etapas:
+O Código(1) executa um fluxo em quatro etapas:
 1. Carregamento e cache: Lê polígonos de fragmentos, subconjunto sem áreas urbanas, linhas de ligação candidatas e interseções com UCs; salva um cache comprimido filtrado por um teto físico máximo de distância/custo.
 
 2. Integração raster-linha: Amostra mapas de resistência raster ao longo de cada linha (n_passos baseados em TAMANHO_PIXEL_METROS), aplica penalidade/bloqueio (np.inf) caso o miolo da linha atravesse pixels de resistência menor ou igual a RESISTENCIA_CLASSE_FLORESTA (1.0), e calcula o custo acumulado de cada conexão.
@@ -38,3 +38,25 @@ caminhos_e_gargalos_UCs().csv - Diagnóstico de conectividade entre UC1 e UC2 po
 ARQUIVO_CACHE.npz - Cache das arestas filtradas (u, v, coordenadas iniciais/finais e distância euclidiana/comprimento);
 Rotas_e_Gargalos_UCs - camada temporária com segmentos de Rota_Otima ou Gargalo_Bloqueio para a terceira escala (idx_esc == 2) de cada espécie;
 Alcance_UC - coluna gerada na CAMADA_TOTAL indicando quais fragmentos estão conectados a quais UCs.
+
+Análise de Conectividade Funcional e Caminhos entre UCs no QGIS (Sem Megabloco)
+Script em Python para o ambiente do QGIS que avalia a conectividade funcional da paisagem, o efeito de áreas urbanas e a conectividade entre Unidades de Conservação (FLONA e APA) — excluindo o maior fragmento da paisagem (megabloco) das análises de rede — para três espécies de aves florestais em múltiplas escalas de resistência.
+O Código(2) é quase o mesmo que o Código(1), com as seguintes mudanças:
+Na etapa 2, logo após as definições de vetor_areas e mask_sem_urbano, adicionar as linhas no codigo:
+idx_megabloco = int(np.argmax(vetor_areas))
+area_megabloco = float(vetor_areas[idx_megabloco])
+print(f"Megabloco identificado: fid={ids_ordenados[idx_megabloco]} ({area_megabloco:.2f} ha) — EXCLUÍDO desta rodada.")
+mask_sem_mega = np.ones(N, dtype=bool)
+mask_sem_mega[idx_megabloco] = False
+idx_todos = np.where(mask_sem_mega)[0].astype(np.int32)
+idx_sem_urb = np.where(mask_sem_urbano & mask_sem_mega)[0].astype(np.int32)
+
+Na etapa 3, dentro da função avaliar_rede, como n_sub agora será N - 1 (e não N), mude a condição que calcula o fluxo_urb de 'if n_sub == N:' para 
+if n_sub == len(idx_todos):
+    np.fill_diagonal(prob_f64, 0.0)
+    sub_sem_urb = mask_sem_urbano[indices_ativos]
+    prob_f64[np.outer(sub_sem_urb, sub_sem_urb)] = 0.0
+    fluxo_urb = float(areas_sub @ prob_f64 @ areas_sub)
+
+Na etapa 4, antes do loop 'for especie, escalas' atualize soma_intra_urbano:
+soma_intra_urbano = float(np.sum(vetor_areas[mask_apenas_urbano & mask_sem_mega] ** 2))
