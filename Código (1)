@@ -56,7 +56,7 @@ ESPECIES_ESCALAS = {
     'Chiroxiphia_caudata':  [130, 195, 260],
     'Xiphorhynchus_fuscus': [145, 218, 290]
 }
-PASTA_SAIDA = "C:\\Users\\LuizaF\\Downloads\\QGIS\\Projetos\\vetores\\cobertura_uso_terra_Brasil zip\\Uso_do_solo_SP_MapBiomas\\metricas_paisagem"
+PASTA_SAIDA = "C:\\Users\\Downloads\\metricas_paisagem"
 CSV_METRICAS = os.path.join(PASTA_SAIDA, 'resultados_resistencia_rigoroso(d_05,filtra_linhas_que_cruzam_frags).csv')
 CSV_UCS = os.path.join(PASTA_SAIDA, 'caminhos_e_gargalos_UCs(d_05,filtra_linhas_que_cruzam_frags).csv')
 ARQUIVO_CACHE = os.path.join(PASTA_SAIDA, 'cache_linhas_2900m_ogr.npz')
