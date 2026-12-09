@@ -1,0 +1,243 @@
+'''
+Código auxiliar gerado com suporte do Google Gemini (versão 4 Hydrogen)
+Código aplicado no terminal python do QGIS 3.44.13
+Data: 01/12/2026 | Prompt: "utilizando o texto no artigo https://doi.org/10.1007/s10980-011-9667-2 
+como eferencia inicial, me ajude a contruir um codigo utilizando ferramentas do QGIS (preferencialmente ferramentas 
+nativas) para a conectividade ecologica utilizando uma abordagem multi escalar com as especies Chiroxiphia caudata, 
+Pyriglena leucoptera e Xiphorhynchus fuscus. Inclua outras metricas importantes para uma analise de conectividade
+ecologica como effective mesh size, e within-patch connectivity. Considere que minha analise é totalmente baseada 
+em dados coletados de outros artigos, portanto nao estou trabalhando com amostras e sim com dados espaciais apenas, 
+em conjunto com dados de dispersão e tamanho de habitats das especies, considere o objetivo de comparar dois grafos 
+de fragmentos, um da paisagem total e outro sem os fragmentos urbanos (utilizando um buffer de 200 metros em torno 
+da classificação urbana e retirando os fragmentos dentro deste buffer), para comparar a conectividade da paisagem 
+com e sem os fragmentos urbanos. Considere a camada de resistencia de cada especie para o calculo da distancia maxima
+possivel e para os calculos do caminho de custo minimo entre dois conjuntos de fragmentos especificos. Me ajude a 
+otimizar o codigo, pois são mais de 7500 fragmentos."
+Revisado e adaptado pela autora.
+'''
+import os
+import math
+import time
+import csv
+import numpy as np
+from osgeo import gdal
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import dijkstra, connected_components
+from qgis.core import QgsProject, QgsField, QgsVectorLayer, QgsFeature, QgsGeometry, QgsPointXY
+from PyQt5.QtCore import QVariant
+
+# 1. PARÂMETROS (MESMOS DO SCRIPT 1)
+
+CAMADA_TOTAL = 'insira_a_camada_contendo_todos_os_fragmentos_florestais'
+CAMADA_SEM_URBANOS = 'insira_a_camada_contendo_os_fragmentos_florestais_exceto_fragmentos_urbanos'
+CAMADA_FRAG_UC1 = 'insira_camada_com_os_fragmentos_que_tem_interseccao_com_a_FLONA'
+CAMADA_FRAG_UC2 = 'insira_camada_com_os_fragmentos_que_tem_interseccao_com_a_APA'
+CAMPO_ID = 'fid'
+CAMPO_AREA_HA = 'area_ha'
+COLUNA_ID_ORIGEM = 'fid'
+COLUNA_ID_DESTINO = 'fid_2'
+AREA_PAISAGEM_HA = 277432.55
+RASTERS_RESISTENCIA = {
+    'Pyriglena_leucoptera': 'mapa_resistencia_P_leucoptera',
+    'Chiroxiphia_caudata':  'mapa_de_resistencia_C_caudata',
+    'Xiphorhynchus_fuscus': 'mapa_resistencia_X_fuscus'
+}
+ESPECIES_ESCALAS = {
+    'Pyriglena_leucoptera': [60, 90, 120],
+    'Chiroxiphia_caudata':  [130, 195, 260],
+    'Xiphorhynchus_fuscus': [145, 218, 290]
+}
+MAX_ROTAS_RANKING = 5   # <-- Quantidade máxima de rotas ranqueadas por escala
+RESISTENCIA_PIXEL_MATRIZ_ABERTA = 100.0
+RESISTENCIA_CLASSE_FLORESTA = 1.0
+TAMANHO_PIXEL_METROS = 9.49
+PASTA_SAIDA = "C:\\Users\\Downloads\\metricas_paisagem"
+ARQUIVO_CACHE = os.path.join(PASTA_SAIDA, 'cache_linhas_2900m_ogr.npz')
+CSV_RANKING = os.path.join(PASTA_SAIDA, 'ranking_top5_rotas_e_gargalos_9escalas.csv')
+
+# 2. CARREGAMENTO RÁPIDO VIA CACHE
+  
+t0 = time.time()
+projeto = QgsProject.instance()
+lyr_tot = projeto.mapLayersByName(CAMADA_TOTAL)[0]
+lyr_sem = projeto.mapLayersByName(CAMADA_SEM_URBANOS)[0]
+lyr_uc1 = projeto.mapLayersByName(CAMADA_FRAG_UC1)[0]
+lyr_uc2 = projeto.mapLayersByName(CAMADA_FRAG_UC2)[0]
+idx_id_tot = lyr_tot.fields().indexOf(CAMPO_ID)
+idx_id_sem = lyr_sem.fields().indexOf(CAMPO_ID)
+ids_ordenados = sorted([int(f[idx_id_tot]) for f in lyr_tot.getFeatures() if f.geometry() and not f.geometry().isEmpty()])
+N = len(ids_ordenados)
+id_para_idx = {nid: i for i, nid in enumerate(ids_ordenados)}
+ids_sem_set = {int(f[idx_id_sem]) for f in lyr_sem.getFeatures() if int(f[idx_id_sem]) in id_para_idx}
+mask_urbano = np.array([nid not in ids_sem_set for nid in ids_ordenados], dtype=bool)
+def ler_idxs_uc(camada):
+    c_idx = camada.fields().indexOf(CAMPO_ID)
+    return sorted([id_para_idx[int(f[c_idx])] for f in camada.getFeatures() if int(f[c_idx]) in id_para_idx])
+idxs_uc1 = ler_idxs_uc(lyr_uc1)
+idxs_uc2 = ler_idxs_uc(lyr_uc2)
+set1, set2 = set(idxs_uc1), set(idxs_uc2)
+c_data = np.load(ARQUIVO_CACHE)
+u_arr, v_arr = c_data['u'], c_data['v']
+x1_arr, y1_arr, x2_arr, y2_arr = c_data['x1'], c_data['y1'], c_data['x2'], c_data['y2']
+dist_euc_arr = c_data['dist']
+M = len(u_arr)
+mapa_par_linha = {(min(u_arr[i], v_arr[i]), max(u_arr[i], v_arr[i])): i for i in range(M)}
+def integrar_raster(nome_raster):
+    ds = gdal.Open(projeto.mapLayersByName(nome_raster)[0].source())
+    banda = ds.GetRasterBand(1)
+    nodata = banda.GetNoDataValue()
+    arr = banda.ReadAsArray().astype(np.float32)
+    gt = ds.GetGeoTransform()
+    n_rows, n_cols = arr.shape
+    ds = None
+    if nodata is not None:
+        arr[arr == nodata] = RESISTENCIA_PIXEL_MATRIZ_ABERTA
+    arr[arr <= 0] = RESISTENCIA_PIXEL_MATRIZ_ABERTA
+    custos = np.zeros(M, dtype=np.float32)
+    n_passos = np.maximum(1, np.ceil(dist_euc_arr / TAMANHO_PIXEL_METROS)).astype(np.int32)
+    fator = ((dist_euc_arr / n_passos) / TAMANHO_PIXEL_METROS).astype(np.float32)
+    for ini in range(0, M, 15000):
+        fim = min(M, ini + 15000)
+        np_sub = n_passos[ini:fim]
+        max_p = int(np.max(np_sub))
+        grade = np.arange(max_p, dtype=np.float64)[None, :]
+        mask_v = grade < np_sub[:, None]
+        t_mat = (grade + 0.5) / np_sub[:, None]
+        xs = x1_arr[ini:fim, None] + t_mat * (x2_arr[ini:fim, None] - x1_arr[ini:fim, None])
+        ys = y1_arr[ini:fim, None] + t_mat * (y2_arr[ini:fim, None] - y1_arr[ini:fim, None])
+        cols = np.clip(((xs - gt[0]) / gt[1]).astype(np.int32), 0, n_cols - 1)
+        rows = np.clip(((ys - gt[3]) / gt[5]).astype(np.int32), 0, n_rows - 1)
+        vals = arr[rows, cols]
+        vals[~mask_v] = 0.0
+        c_bloco = np.sum(vals, axis=1) * fator[ini:fim]
+        if max_p >= 4:
+            miolo = (grade >= 1) & (grade <= (np_sub[:, None] - 2))
+            c_bloco[np.any(miolo & (vals <= RESISTENCIA_CLASSE_FLORESTA), axis=1)] = np.inf
+        custos[ini:fim] = c_bloco
+    custos[dist_euc_arr == 0] = 0.0
+    return custos
+
+# 3. EXTRAÇÃO DO TOP 5 ROTAS RANQUEADAS E GARGALOS EM TODAS AS 9 ESCALAS
+  
+tabela_ranking = []
+feicoes_mapa = []
+frequencia_nos_rotas = np.zeros(N, dtype=np.int32)
+for especie, escalas in ESPECIES_ESCALAS.items():
+    custo_arr = integrar_raster(RASTERS_RESISTENCIA[especie])
+    for d_ref in escalas:
+        custo_ref = (float(d_ref) / TAMANHO_PIXEL_METROS) * RESISTENCIA_PIXEL_MATRIZ_ABERTA
+        ativas = (custo_arr <= custo_ref)
+        su, sv, cu, du = u_arr[ativas], v_arr[ativas], custo_arr[ativas], dist_euc_arr[ativas]
+        g_base = csr_matrix((np.concatenate([cu, cu]), (np.concatenate([su, sv]), np.concatenate([sv, su]))), shape=(N, N), dtype=np.float32)
+        _, labels = connected_components(g_base, directed=False)
+        nos_uc1 = np.isin(labels, list({labels[i] for i in idxs_uc1}))
+        nos_uc2 = np.isin(labels, list({labels[i] for i in idxs_uc2}))
+        if np.any(nos_uc1 & nos_uc2):
+            # Extrai até MAX_ROTAS_RANKING caminhos ordenados por custo crescente
+            # Penalizando a cada rodada o elo de maior custo da rota anterior (Yen / Penalização de Gargalo)
+            cu_trabalho = cu.copy()
+            rotas_encontradas = set()
+            rank = 0
+            for _ in range(MAX_ROTAS_RANKING * 3):
+                if rank >= MAX_ROTAS_RANKING:
+                    break
+                g_iter = csr_matrix((np.concatenate([cu_trabalho, cu_trabalho]), (np.concatenate([su, sv]), np.concatenate([sv, su]))), shape=(N, N), dtype=np.float32)
+                d_mat, preds = dijkstra(g_iter, directed=False, indices=idxs_uc1, return_predecessors=True)
+                sub = d_mat[:, idxs_uc2]
+                if np.isinf(np.min(sub)):
+                    break
+                pi, pj = np.unravel_index(np.argmin(sub), sub.shape)
+                orig_i, dest_i = idxs_uc1[pi], idxs_uc2[pj]
+                pl = preds[pi]
+                caminho = []
+                curr = dest_i
+                while curr != -9999 and curr != orig_i:
+                    caminho.append(curr)
+                    curr = int(pl[curr])
+                caminho.append(orig_i)
+                caminho.reverse()
+                tupla_rota = tuple(caminho)
+                # Penaliza o trecho mais caro da rota encontrada para forçar rotas alternativas na próxima iteração
+                custos_trechos = []
+                for s in range(len(caminho) - 1):
+                    chave = (min(caminho[s], caminho[s+1]), max(caminho[s], caminho[s+1]))
+                    li = mapa_par_linha[chave]
+                    custos_trechos.append((custo_arr[li], chave))
+                pior_chave = max(custos_trechos, key=lambda x: x[0])[1]
+                mask_pior = ((np.minimum(su, sv) == pior_chave[0]) & (np.maximum(su, sv) == pior_chave[1]))
+                cu_trabalho[mask_pior] = np.inf
+                if tupla_rota in rotas_encontradas:
+                    continue
+                rotas_encontradas.add(tupla_rota)
+                rank += 1
+                custo_real = sum(x[0] for x in custos_trechos)
+                dist_real = sum(dist_euc_arr[mapa_par_linha[x[1]]] for x in custos_trechos)
+                ids_rota = [ids_ordenados[i] for i in caminho]
+                interm_idxs = [i for i in caminho if i not in set1 and i not in set2]
+                n_urbanos_rota = int(np.sum(mask_urbano[interm_idxs])) if interm_idxs else 0
+                for idx_no in interm_idxs:
+                    frequencia_nos_rotas[idx_no] += 1
+                tipo_label = 'Rota_Otima_Rank1' if rank == 1 else f'Rota_Alternativa_Rank{rank}'
+                for s in range(len(caminho) - 1):
+                    li = mapa_par_linha[(min(caminho[s], caminho[s+1]), max(caminho[s], caminho[s+1]))]
+                    feicoes_mapa.append((tipo_label, rank, especie, d_ref, int(ids_ordenados[caminho[s]]), int(ids_ordenados[caminho[s+1]]),
+                                         round(float(custo_arr[li]), 1), round(float(custo_real), 1), round(float(dist_euc_arr[li]), 1),
+                                         n_urbanos_rota, float(x1_arr[li]), float(y1_arr[li]), float(x2_arr[li]), float(y2_arr[li])))
+                tabela_ranking.append({
+                    'Especie': especie, 'Escala_m': d_ref, 'Status': 'CONECTADAS', 'Rank_Rota': rank,
+                    'Custo_Acumulado': round(float(custo_real), 1), 'Orcamento_Max_Elo': round(custo_ref, 1),
+                    'Distancia_Intervalos_m': round(float(dist_real), 1), 'Qtd_Stepping_Stones': len(interm_idxs),
+                    'Qtd_Urbanos_na_Rota': n_urbanos_rota, 'Sequencia_FIDs': " -> ".join(map(str, ids_rota))
+                })
+            print(f"{especie} ({d_ref}m): CONECTADAS -> {rank} rotas ranqueadas extraídas.")
+        else:
+            # Escala desconectada: registra até os 3 principais gargalos de fronteira
+            ponte_dir = (((nos_uc1[u_arr] & nos_uc2[v_arr]) | (nos_uc2[u_arr] & nos_uc1[v_arr])) & (custo_arr < np.inf))
+            idxs_p = np.where(ponte_dir)[0]
+            if len(idxs_p) > 0:
+                ordem_p = idxs_p[np.argsort(custo_arr[idxs_p])][:3]
+                for rk, mp in enumerate(ordem_p, start=1):
+                    c_g, d_g = float(custo_arr[mp]), float(dist_euc_arr[mp])
+                    ia, ib = int(ids_ordenados[u_arr[mp]]), int(ids_ordenados[v_arr[mp]])
+                    feicoes_mapa.append(('Gargalo_Bloqueio', rk, especie, d_ref, ia, ib, round(c_g, 1), round(c_g, 1), round(d_g, 1), 0,
+                                         float(x1_arr[mp]), float(y1_arr[mp]), float(x2_arr[mp]), float(y2_arr[mp])))
+                    tabela_ranking.append({
+                        'Especie': especie, 'Escala_m': d_ref, 'Status': 'DESCONECTADAS', 'Rank_Rota': rk,
+                        'Custo_Acumulado': round(c_g, 1), 'Orcamento_Max_Elo': round(custo_ref, 1),
+                        'Distancia_Intervalos_m': round(d_g, 1), 'Qtd_Stepping_Stones': 0,
+                        'Qtd_Urbanos_na_Rota': 0, 'Sequencia_FIDs': f"GARGALO: fid {ia} <-> fid {ib} (Excede em {c_g - custo_ref:.1f} pts)"
+                    })
+            else:
+                tabela_ranking.append({
+                    'Especie': especie, 'Escala_m': d_ref, 'Status': 'DESCONECTADAS', 'Rank_Rota': 0,
+                    'Custo_Acumulado': 'Infinito', 'Orcamento_Max_Elo': round(custo_ref, 1),
+                    'Distancia_Intervalos_m': 'N/A', 'Qtd_Stepping_Stones': 0,
+                    'Qtd_Urbanos_na_Rota': 0, 'Sequencia_FIDs': "Sem elo direto entre fronteiras (requer stepping stones)"
+                })
+            print(f"{especie} ({d_ref}m): DESCONECTADAS -> Gargalos mapeados.")
+
+# 4. CRIA CAMADA VETORIAL NO QGIS E SALVA CSV
+
+lyr_rank = QgsVectorLayer(f"LineString?crs={lyr_tot.crs().authid()}", "Top5_Rotas_e_Gargalos_9Escalas", "memory")
+pr = lyr_rank.dataProvider()
+pr.addAttributes([
+    QgsField("Tipo", QVariant.String), QgsField("Rank", QVariant.Int), QgsField("Especie", QVariant.String),
+    QgsField("Escala_m", QVariant.Int), QgsField("FID_A", QVariant.Int), QgsField("FID_B", QVariant.Int),
+    QgsField("Custo_Elo", QVariant.Double), QgsField("Custo_Rota", QVariant.Double), QgsField("Dist_m", QVariant.Double),
+    QgsField("Urb_Rota", QVariant.Int)
+])
+lyr_rank.updateFields()
+feats = []
+for (tp, rk, esp, esc, fa, fb, ce, cr, dm, ur, x1, y1, x2, y2) in feicoes_mapa:
+    f = QgsFeature()
+    f.setGeometry(QgsGeometry.fromPolylineXY([QgsPointXY(x1, y1), QgsPointXY(x2, y2)]))
+    f.setAttributes([tp, rk, esp, esc, fa, fb, ce, cr, dm, ur])
+    feats.append(f)
+pr.addFeatures(feats)
+lyr_rank.updateFields()
+projeto.addMapLayer(lyr_rank)
+with open(CSV_RANKING, mode='w', newline='', encoding='utf-8-sig') as f:
+    w = csv.DictWriter(f, fieldnames=tabela_ranking[0].keys(), delimiter=';')
+    w.writeheader()
+    w.writerows(tabela_ranking)
+print(f"\nCONCLUÍDO EM {time.time() - t0:.2f}s! Planilha salva em: {CSV_RANKING}")
