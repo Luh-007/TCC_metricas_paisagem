@@ -1,5 +1,6 @@
 # TCC_metricas_paisagem
 
+Código (1):
 Análise de Conectividade Funcional e Caminhos entre UCs no QGIS
 Script em Python para o console do QGIS que avalia a conectividade funcional da paisagem, o efeito de áreas urbanas e a conectividade entre Unidades de Conservação (FLONA e APA) para três espécies de aves florestais em múltiplas escalas de resistência.
 
@@ -39,6 +40,9 @@ ARQUIVO_CACHE.npz - Cache das arestas filtradas (u, v, coordenadas iniciais/fina
 Rotas_e_Gargalos_UCs - camada temporária com segmentos de Rota_Otima ou Gargalo_Bloqueio para a terceira escala (idx_esc == 2) de cada espécie;
 Alcance_UC - coluna gerada na CAMADA_TOTAL indicando quais fragmentos estão conectados a quais UCs.
 
+################################################################################################################
+
+Código (2):
 Análise de Conectividade Funcional e Caminhos entre UCs no QGIS (Sem Megabloco)
 Script em Python para o ambiente do QGIS que avalia a conectividade funcional da paisagem, o efeito de áreas urbanas e a conectividade entre Unidades de Conservação (FLONA e APA) — excluindo o maior fragmento da paisagem (megabloco) das análises de rede — para três espécies de aves florestais em múltiplas escalas de resistência.
 O Código(2) é quase o mesmo que o Código(1), com as seguintes mudanças:
@@ -60,3 +64,29 @@ if n_sub == len(idx_todos):
 
 Na etapa 4, antes do loop 'for especie, escalas' atualize soma_intra_urbano:
 soma_intra_urbano = float(np.sum(vetor_areas[mask_apenas_urbano & mask_sem_mega] ** 2))
+
+###############################################################################################################
+Ranking de Rotas Alternativas (Top 5) e Gargalos entre UCs no QGIS
+Script em Python para o ambiente do QGIS que reutiliza o cache de linhas (cache_linhas_2900m_ogr.npz) e os mapas de resistência para extrair até 5 rotas ranqueadas (por penalização iterativa do trecho mais caro da rota anterior) ou os 3 principais gargalos de fronteira entre duas Unidades de Conservação (FLONA e APA) nas 9 combinações de espécie e escala.
+
+Pré-requisitos e Dependências:
+QGIS com ambiente Python / PyQGIS e PyQt5, pacotes Python no ambiente do QGIS: numpy, scipy (scipy.sparse, scipy.sparse.csgraph), gdal (osgeo)
+Cache prévio: O arquivo ARQUIVO_CACHE (cache_linhas_2900m_ogr.npz) já deve existir na pasta configurada, com as informações da leitura da camada gerada a partir da ferramenta linha mais curta entre feições com distancia maxima de 2900 metros e até 1200 vizinhos (u, v, x1, y1, x2, y2 e dist).
+
+Camadas e Rasters necessarias:
+As seguintes camadas precisam estar carregadas no QgsProject ativo com os nomes configurados na seção 1.:
+Polígonos totais (CAMADA_TOTAL): Camada de fragmentos com o campo CAMPO_ID (fid);
+Polígonos sem urbanos (CAMADA_SEM_URBANOS): Camada de referência usada para identificar fragmentos urbanos (mask_urbano);
+Fragmentos das UCs (CAMADA_FRAG_UC1 e CAMADA_FRAG_UC2): Camadas com os fids associados a cada UC;
+Rasters de resistência (RASTERS_RESISTENCIA): Mapas raster em camada no QGIS para Pyriglena_leucoptera, Chiroxiphia_caudata e Xiphorhynchus_fuscus.
+
+Processa:
+Integração raster-linha: Amostra os rasters de resistência ao longo de cada aresta (TAMANHO_PIXEL_METROS), aplica np.inf se o miolo da linha (n_passos >= 4) atravessar valores menores ou iguais a RESISTENCIA_CLASSE_FLORESTA (1.0) e calcula o custo por linha.
+
+Extração de rotas ranqueadas e gargalos (9 escalas):
+Quando conectadas (nos_uc1 & nos_uc2): Filtra elos com custo menor ou igual a custo_ref e executa até MAX_ROTAS_RANKING (5) extrações via dijkstra, bloqueando (np.inf) o trecho de maior custo de cada rota encontrada para buscar alternativas; contabiliza stepping stones e fragmentos urbanos intermediários (Qtd_Urbanos_na_Rota).
+Quando desconectadas: Localiza até 3 elos com custo finito ligando diretamente os conjuntos alcançados por UC1 e UC2, ordenados por menor custo, e registra o quanto excedem custo_ref.
+
+Exportação tabular e camada vetorial: Salva o ranking em CSV e adiciona ao projeto QGIS a camada temporária de memória Top5_Rotas_e_Gargalos_9Escalas com atributos de rank, custo do elo, custo da rota, distância e contagem de urbanos na rota.
+Arquivo CSV: Lista ranqueada por espécie e escala (Rank_Rota, Status, Custo_Acumulado, Orcamento_Max_Elo, Distancia_Intervalos_m, Qtd_Stepping_Stones, Qtd_Urbanos_na_Rota e Sequencia_FIDs ou descrição do gargalo).
+Camada adicionada ao projeto QGIS: todos os trechos extraídos nas 9 escalas (Rota_Otima_Rank1, Rota_Alternativa_Rank2..5 ou Gargalo_Bloqueio), com Tipo, Rank, Especie, Escala_m, FID_A, FID_B, Custo_Elo, Custo_Rota, Dist_m e Urb_Rota.
